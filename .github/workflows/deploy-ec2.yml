@@ -25,10 +25,10 @@ on:
       env-file:
         type: string
         default: .env
-      # docker compose build on a t2.medium regularly exceeds the action's 10m default.
+      # Includes up to 45 minutes of waiting for another repo's deploy (see the lock below).
       timeout:
         type: string
-        default: 30m
+        default: 60m
     secrets:
       EC2_HOST:
         required: true
@@ -40,8 +40,8 @@ on:
 permissions:
   contents: read
 
-# One deploy at a time per calling repo. Two overlapping runs would interleave their builds in the
-# same working tree on the box.
+# One deploy at a time per calling repo: two overlapping runs would interleave their builds in the
+# same working tree on the box. The lock in the script below does the same between repos.
 concurrency:
   group: deploy-ec2-${{ github.repository }}
   cancel-in-progress: false
@@ -61,6 +61,13 @@ jobs:
           # and stops a race with anything that lands while the build is running.
           script: |
             set -e
+            # One build at a time on the whole box. A concurrency group can't span repos, and on
+            # 2026-12-27 builds from three repos at once ran it out of memory. Every repo that deploys
+            # there uses this same lock file. The kernel frees it once the last process of this deploy
+            # has ended, also after a crash, so it can't be left locked.
+            exec 9>/run/lock/box-deploy.lock
+            flock -n 9 || { echo "Another deploy is building on the box. Waiting for it."; flock -w 2700 9; } ||
+              { echo "The box was still busy after 45 minutes. Run this deploy again."; exit 1; }
             cd ${{ inputs.app-dir }}
             git fetch origin
             git checkout ${{ github.sha }}
